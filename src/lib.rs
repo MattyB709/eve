@@ -11,7 +11,7 @@ mod tests {
         let mut servo = Sts3215::new("/dev/ttyACM0", 1_000_000, 5000).expect("couldn't open port");
         let packet = servo.ping(4);
         match packet {
-            Ok(Sts3215ResponsePacket::PingResponse {
+            Ok(PingResponse {
                 id,
                 working_condition,
             }) => {
@@ -19,9 +19,6 @@ mod tests {
             }
             Err(servo_error) => {
                 println!("error pinging servo: {:?}", servo_error);
-            }
-            _ => {
-                println!("unexpected packet");
             }
         }
     }
@@ -32,14 +29,12 @@ mod tests {
         loop {
             match servo.read(4, Sts3215MemoryTableRegister::CurrentLocation) {
                 Ok(packet) => {
-                    if let Sts3215ResponsePacket::ReadResponse {
+                    let ReadResponse {
                         id,
                         working_condition,
                         data,
-                    } = packet
-                    {
-                        println!("id: {id} {working_condition} {data}");
-                    }
+                    } = packet;
+                    println!("id: {id} {working_condition} {data}");
                 }
                 Err(servo_error) => {
                     println!("error reading servo: {:?}", servo_error);

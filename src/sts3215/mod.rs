@@ -17,14 +17,15 @@ pub struct Sts3215 {
 }
 
 pub struct PingResponse {
-    id: u8,
-    working_condition: u8,
+    pub id: u8,
+    pub working_condition: u8,
 }
-    
+
+#[derive(Debug)]
 pub struct ReadResponse {
-    id: u8,
-    working_condition: u8,
-    data: u16,
+    pub id: u8,
+    pub working_condition: u8,
+    pub data: u16,
 }
 pub struct WriteResponse {
     id: u8,
@@ -59,7 +60,7 @@ pub enum Sts3215MemoryTableRegister {
     CurrentLocation,
     OperationMode,
     TargetLocation,
-    CurrentVoltage
+    CurrentVoltage,
 }
 
 impl Sts3215MemoryTableRegister {
@@ -95,21 +96,18 @@ impl Sts3215 {
         Ok(Sts3215 { port })
     }
 
-    // this function should be able to send any command to the servo and return the raw response buffer, plus handle error checking and checksum verification
-    fn serial_send_and_recv(&mut self, buffer: Vec<u8>) -> Result<Vec<u8>, ServoError> {
+    fn serial_send(&mut self, buffer: Vec<u8>) -> Result<(), ServoError> {
         let mut formatted_buffer = vec![0xff, 0xff];
         let check_sum: u8 = !(buffer.iter().fold(0, |acc, x| acc.wrapping_add(*x)));
-        let id = buffer[0];
         formatted_buffer.extend(buffer);
         formatted_buffer.push(check_sum);
         self.port
             .write_all(formatted_buffer.as_slice())
             .map_err(ServoError::Io)?;
-        if id == BROADCAST_ID {
-            // For broadcast messages, we don't expect a response
-            return Ok(Vec::new());
-        }
+        Ok(())
+    }
 
+    fn serial_recv(&mut self) -> Result<Vec<u8>, ServoError> {
         let mut recv_buffer = vec![0; 4];
 
         self.port
@@ -128,6 +126,11 @@ impl Sts3215 {
             .read_exact(&mut buffer_rest)
             .map_err(ServoError::Io)?;
 
+        // A response must contain at least a status byte and checksum.
+        if length < 2 {
+            return Err(ServoError::InvalidResponse);
+        }
+
         let error = buffer_rest[0];
 
         // checksum is calculated using id, length, instruction, and parameters, with a negation
@@ -138,16 +141,24 @@ impl Sts3215 {
         if calculated_check_sum != buffer_rest[buffer_rest.len() - 1] {
             return Err(ServoError::InvalidResponse);
         }
-        
+
         if error != 0 {
-            let servo_status_error = StatusErrorFlags::from_bits(error)
-                .unwrap_or_else(|| panic!("Invalid error byte received from servo: {error}"));
+            let servo_status_error = StatusErrorFlags::from_bits_retain(error);
             return Err(ServoError::ServoStatusError(servo_status_error));
         }
 
-
         recv_buffer.extend(buffer_rest);
         Ok(recv_buffer)
+    }
+    // this function should be able to send any command to the servo and return the raw response buffer, plus handle error checking and checksum verification
+    fn serial_send_and_recv(&mut self, buffer: Vec<u8>) -> Result<Vec<u8>, ServoError> {
+        let id = buffer[0];
+        self.serial_send(buffer)?;
+        if id == BROADCAST_ID {
+            // For broadcast messages, we don't expect a response
+            return Ok(Vec::new());
+        }
+        self.serial_recv()
     }
 
     pub fn ping(&mut self, id: u8) -> Result<PingResponse, ServoError> {
@@ -165,8 +176,13 @@ impl Sts3215 {
         id: u8,
         register: Sts3215MemoryTableRegister,
     ) -> Result<ReadResponse, ServoError> {
-        let buffer =
-            self.serial_send_and_recv(vec![id, 0x4, READ_INSTR, register.address(), register.size()])?;
+        let buffer = self.serial_send_and_recv(vec![
+            id,
+            0x4,
+            READ_INSTR,
+            register.address(),
+            register.size(),
+        ])?;
 
         assert_eq!(buffer[3], register.size() + 2); // checking that effective data length is correct
         let output = if register.size() == 1 {
@@ -207,37 +223,88 @@ impl Sts3215 {
         register: Sts3215MemoryTableRegister,
         data: Vec<Vec<u8>>,
     ) -> Result<(), ServoError> {
-        assert!(data.len() > 0);
-        assert_eq!(ids.len(), data.len());
-        
+        if ids.is_empty() || ids.len() != data.len() {
+            return Err(ServoError::InvalidParameters);
+        }
+
         let message_length = data[0].len();
+        if message_length == 0 || data.iter().any(|bytes| bytes.len() != message_length) {
+            return Err(ServoError::InvalidParameters);
+        }
+
         let num_packets = ids.len();
         let total_length = (message_length + 1) * num_packets + 4; // see formula in sts3215 manual
-        if total_length as u8 > u8::MAX {
-            return Err(ServoError::PacketTooLong);
-        }
-        let mut buf = vec![BROADCAST_ID, total_length as u8, SYNC_WRITE_INSTR, register.address(), message_length as u8];
+        let total_length = u8::try_from(total_length).map_err(|_| ServoError::PacketTooLong)?;
+        let mut buf = vec![
+            BROADCAST_ID,
+            total_length,
+            SYNC_WRITE_INSTR,
+            register.address(),
+            message_length as u8,
+        ];
         for i in 0..ids.len() {
             buf.push(ids[i]);
             buf.extend_from_slice(&data[i])
-        }
-        if buf.len() != total_length - 1 {
-            return Err(ServoError::InvalidParameters);
         }
         self.serial_send_and_recv(buf)?;
         Ok(())
     }
 
+    // read a register value from multiple servos. Returns the last error found, if any
     pub fn read_sync(
         &mut self,
         ids: Vec<u8>,
-        register: Sts3215MemoryTableRegister)
-    -> Result<Vec<ReadResponse>, ServoError> {
+        register: Sts3215MemoryTableRegister,
+    ) -> Result<Vec<ReadResponse>, ServoError> {
         let num_packets = ids.len();
-        let mut buf = vec![BROADCAST_ID, (num_packets + 4) as u8, SYNC_READ_INSTR, register.address(), register.size()];
-        buf.extend(ids);
-        let result = self.serial_send_and_recv(buf)?;
-        
-        unimplemented!()
+        let length = u8::try_from(num_packets + 4).map_err(|_| ServoError::PacketTooLong)?;
+        if ids.is_empty()
+            || ids
+                .iter()
+                .enumerate()
+                .any(|(index, id)| *id >= BROADCAST_ID || ids[..index].contains(id))
+        {
+            return Err(ServoError::InvalidParameters);
+        }
+
+        let mut buf = vec![
+            BROADCAST_ID,
+            length,
+            SYNC_READ_INSTR,
+            register.address(),
+            register.size(),
+        ];
+        buf.extend_from_slice(&ids);
+        self.serial_send(buf)?;
+        let mut caught_error = None;
+        let mut read_responses = Vec::with_capacity(num_packets);
+        // Keep receiving after errors so later replies do not become the next command's reply.
+        for id in ids {
+            match self.serial_recv() {
+                Ok(buf) => {
+                    if buf[2] != id || buf[3] != register.size() + 2 {
+                        caught_error = Some(ServoError::InvalidResponse);
+                        continue;
+                    }
+
+                    let data = if register.size() == 1 {
+                        u16::from(buf[5])
+                    } else {
+                        u16::from_le_bytes([buf[5], buf[6]])
+                    };
+                    read_responses.push(ReadResponse {
+                        id: buf[2],
+                        working_condition: buf[4],
+                        data,
+                    });
+                }
+                Err(error) => caught_error = Some(error),
+            }
+        }
+
+        match caught_error {
+            Some(error) => Err(error),
+            None => Ok(read_responses),
+        }
     }
 }

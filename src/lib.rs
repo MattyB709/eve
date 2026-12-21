@@ -1,3 +1,4 @@
+pub mod so101;
 pub mod sts3215;
 
 #[cfg(test)]

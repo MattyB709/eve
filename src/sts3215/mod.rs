@@ -16,6 +16,7 @@ pub struct Sts3215 {
     port: TTYPort,
 }
 
+#[derive(Debug)]
 pub struct PingResponse {
     pub id: u8,
     pub working_condition: u8,
@@ -27,6 +28,8 @@ pub struct ReadResponse {
     pub working_condition: u8,
     pub data: u16,
 }
+
+#[derive(Debug)]
 pub struct WriteResponse {
     id: u8,
     working_condition: u8,

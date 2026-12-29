@@ -1,25 +1,23 @@
+use eve::so101::So101;
 use eve::sts3215::*;
 
 fn _teleop() {
     let mut servo_follow = Sts3215::new("/dev/ttyACM0", 1_000_000, 5000).expect("fuh");
-    let mut min = u16::MAX;
     loop {
-        for id in 1..7 {
-            let response = servo_follow
-                .read(id, Sts3215MemoryTableRegister::CurrentVoltage)
-                .expect("failed");
-            let ReadResponse {
-                id,
-                working_condition: _,
-                data,
-            } = response;
-            if id == 6 {
-                min = u16::min(min, data)
+        match servo_follow.read_sync(
+            vec![1, 2, 3, 4, 5, 6],
+            Sts3215MemoryTableRegister::CurrentLocation,
+        ) {
+            Ok(read_responses) => {
+                for response in read_responses {
+                    print!("id: {} pos: {} ", response.id, response.data);
+                }
+                println!();
             }
-
-            print!("id: {} voltage: {} ", id, data);
+            Err(e) => {
+                println!("error: {:?}", e)
+            }
         }
-        println!("min: {}", min);
     }
     // let mut servo_teach = Sts3215::new("/dev/ttyACM1", 1_000_000, 5000).expect("fuh");
     //     loop {
@@ -45,5 +43,5 @@ fn _teleop() {
 }
 
 fn main() {
-    _teleop()
+    // _teleop()
 }

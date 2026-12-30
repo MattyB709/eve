@@ -83,18 +83,19 @@ impl So101 {
                 .find(|j| j.name == *joint_name)
                 .unwrap_or_else(|| panic!("could not find joint {joint_name}"));
 
-            let [x_axis, y_axis, z_axis] = joint.axis.xyz.0;
-            let axis_joint = Vector3::new(x_axis, y_axis, z_axis);
-
-            let r = t.fixed_view::<3, 3>(0, 0);
-            let omega = r * axis_joint;
-
             let [x, y, z] = joint.origin.xyz.0;
             let [roll, pitch, yaw] = joint.origin.rpy.0;
 
             let t_joint = get_transformation_matrix(x, y, z, roll, pitch, yaw);
 
             t *= t_joint;
+            
+            let [x_axis, y_axis, z_axis] = joint.axis.xyz.0;
+            let axis_joint = Vector3::new(x_axis, y_axis, z_axis);
+
+            let r = t.fixed_view::<3, 3>(0, 0);
+            let omega = r * axis_joint;
+
 
             let q = t.fixed_view::<3, 1>(0, 3);
             let v = -omega.cross(&q);
@@ -113,7 +114,16 @@ impl So101 {
     }
 
     // get the final pose of the gripper given all joint angles. Joint angles are given in order from shoulder to wrist rotator.
-    pub fn forward_kinematics(&mut self, joint_angles: [f64; 5]) -> Matrix4<f64> {}
+    pub fn forward_kinematics(&self, joint_angles: [f64; 5]) -> Matrix4<f64> {
+        let exponential_screws =
+            exponentiate_screw_axes(&self.screw_axes.to_vec(), &joint_angles.to_vec());
+        let mut pose = Matrix4::<f64>::identity();
+        for exponential in exponential_screws {
+            pose *= exponential;
+        }
+        pose *= self.gripper_base;
+        pose
+    }
 }
 
 fn get_transformation_matrix(
@@ -139,7 +149,7 @@ fn rpy_to_rotation_matrix(roll: f64, pitch: f64, yaw: f64) -> Matrix3<f64> {
     let (sin_y, cos_y) = yaw.sin_cos();
 
     let roll_r = Matrix3::<f64>::new(1.0, 0.0, 0.0, 0.0, cos_r, -sin_r, 0.0, sin_r, cos_r);
-    let pitch_r = Matrix3::<f64>::new(cos_p, 0.0, -sin_p, 0.0, 1.0, 0.0, sin_p, 0.0, cos_p);
+    let pitch_r = Matrix3::<f64>::new(cos_p, 0.0, sin_p, 0.0, 1.0, 0.0, -sin_p, 0.0, cos_p);
     let yaw_r = Matrix3::<f64>::new(cos_y, -sin_y, 0.0, sin_y, cos_y, 0.0, 0.0, 0.0, 1.0);
     yaw_r * pitch_r * roll_r
 }
@@ -156,7 +166,10 @@ fn exponentiate_screw_axes(screws: &Vec<ScrewAxis>, thetas: &Vec<f64>) -> Vec<Ma
         let x = screw.omega.x;
         let y = screw.omega.y;
         let z = screw.omega.z;
-        let skew_omega = Matrix3::new(0.0, -z, y, z, 0.0, -x, -y, x, 0.0);
+        let skew_omega = Matrix3::new(
+            0.0, -z, y, 
+            z, 0.0, -x, 
+            -y, x, 0.0);
         let skew_omega_squared = skew_omega * skew_omega;
         let omega_exponential =
             Matrix3::<f64>::identity() + skew_omega * sin + skew_omega_squared * (1.0 - cos);
@@ -203,5 +216,72 @@ mod tests {
         for screw in screw_matrices {
             println!("{}", screw);
         }
+    }
+
+    #[test]
+    fn inspect_fk() {
+        let path = "./assets/so101_new_calib.urdf";
+        let so101 = So101::new(path).expect("failed");
+        let thetas = [0.0, 3.14159, 0.0, -3.14159, 0.0];
+        let final_pose = so101.forward_kinematics(thetas);
+        println!("{final_pose}");
+    }
+
+    #[test]
+    fn compare_fk_impls() {
+        let path = "./assets/so101_new_calib.urdf";
+        let so101 = So101::new(path).expect("failed");
+        let thetas = [0.0, 0.0, 0.0, 0.0, 0.0];
+
+        let joint_names = [
+            "shoulder_pan",
+            "shoulder_lift",
+            "elbow_flex",
+            "wrist_flex",
+            "wrist_roll",
+            "gripper",
+        ];
+
+        let urdf = urdf_rs::read_file(path).expect("failed to read file");
+        let mut t = nalgebra::IsometryMatrix3::<f64>::identity();
+        for (i, joint_name) in joint_names.iter().enumerate() {
+            let joint = urdf
+                .joints
+                .iter()
+                .find(|joint| joint.name == *joint_name)
+                .expect("could not find joint {joint_name}");
+        
+                let [x, y, z] = joint.origin.xyz.0;
+                let [roll, pitch, yaw] = joint.origin.rpy.0;
+                let r = nalgebra::Rotation3::from_euler_angles(roll, pitch, yaw);
+                let p = nalgebra::Translation3::new(x, y, z);
+                
+                t *= nalgebra::IsometryMatrix3::from_parts(p, r);
+                
+                if i == 5 {continue};
+                let [x_axis, y_axis, z_axis] = joint.axis.xyz.0;
+                let axis_joint = nalgebra::Unit::new_normalize(Vector3::new(x_axis, y_axis, z_axis));
+                let r = nalgebra::Rotation3::from_axis_angle(&axis_joint, thetas[i]);
+                t *= nalgebra::IsometryMatrix3::from_parts(nalgebra::Translation3::identity(), r);
+                
+        }
+        let fk = so101.forward_kinematics(thetas);
+
+        assert!(
+            t.to_homogeneous()
+                .iter()
+                .zip(fk.iter())
+                .all(|(a, b)| (a - b).abs() <= 1e-9),
+            "FK matrices differ:\nexpected: {t}\nactual: {fk}"
+        );
+    }
+
+    #[test]
+    fn determinant_is_one() {
+        let path = "./assets/so101_new_calib.urdf";
+        let so101 = So101::new(path).expect("failed");
+        let thetas = [0.0, 0.0, 0.0, 0.0, 0.0];
+        let pose = so101.forward_kinematics(thetas);
+        assert!((pose.determinant() - 1.0) < 1e-6);
     }
 }

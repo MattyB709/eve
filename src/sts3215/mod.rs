@@ -66,7 +66,7 @@ pub enum Sts3215MemoryTableRegister {
     CurrentVoltage,
     PositionCorrection,
     EepromLock,
-    TorqueSwitch
+    TorqueSwitch,
 }
 
 impl Sts3215MemoryTableRegister {

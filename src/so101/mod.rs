@@ -222,31 +222,31 @@ impl So101 {
             .map_err(So101Error::ServoError)
     }
 
-    pub fn enable_torque(&mut self) -> Result<(), So101Error>{
+    pub fn enable_torque(&mut self) -> Result<(), So101Error> {
         self.servo_controller
             .as_mut()
             .expect("no servo controller configured".into())
             .write_sync(
                 SERVO_IDS.to_vec(),
                 Sts3215MemoryTableRegister::TorqueSwitch,
-                vec![vec![1, 1, 1, 1, 1, 1]],
-            ).map_err(So101Error::ServoError);
-        Ok(())
-    }
-    
-    pub fn disable_torque(&mut self) -> Result<(), So101Error>{
-        self.servo_controller
-            .as_mut()
-            .expect("no servo controller configured".into())
-            .write_sync(
-                SERVO_IDS.to_vec(),
-                Sts3215MemoryTableRegister::TorqueSwitch,
-                vec![vec![0, 0, 0, 0, 0, 0]],
-            ).map_err(So101Error::ServoError);
+                vec![vec![1]; SERVO_IDS.len()],
+            )
+            .map_err(So101Error::ServoError);
         Ok(())
     }
 
-    
+    pub fn disable_torque(&mut self) -> Result<(), So101Error> {
+        self.servo_controller
+            .as_mut()
+            .expect("no servo controller configured".into())
+            .write_sync(
+                SERVO_IDS.to_vec(),
+                Sts3215MemoryTableRegister::TorqueSwitch,
+                vec![vec![0]; SERVO_IDS.len()],
+            )
+            .map_err(So101Error::ServoError);
+        Ok(())
+    }
 }
 
 // find the new position correction for a given position

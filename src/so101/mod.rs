@@ -1,11 +1,12 @@
 extern crate alloc;
-use crate::sts3215::{ServoError, Sts3215};
+use crate::sts3215::*;
 use alloc::vec::Vec;
 use nalgebra::{Matrix3, Matrix4, Vector3};
 use urdf_rs;
 
 const DEFAULT_BAUDRATE: u32 = 1_000_000;
 const DEFAULT_TIMEOUT: u64 = 5000;
+const SERVO_IDS: [u8; 6] = [1, 2, 3, 4, 5, 6];
 
 #[derive(Debug)]
 pub enum So101Error {
@@ -53,12 +54,56 @@ impl So101 {
         Ok(())
     }
 
-    pub fn read_positions(&mut self) -> Result<Vec<f64>, So101Error> {
-        Ok(vec![])
+    /// Reads nonnegative position ticks for servo IDs 1 through 6.
+    /// Negative servo positions cannot be represented as u16 and return an error.
+    pub fn read_positions(&mut self) -> Result<Vec<u16>, So101Error> {
+        let servo_controller = self
+            .servo_controller
+            .as_mut()
+            .ok_or_else(|| So101Error::Other("No servo controller configured".into()))?;
+        let responses = servo_controller
+            .read_sync(
+                SERVO_IDS.to_vec(),
+                Sts3215MemoryTableRegister::CurrentLocation,
+            )
+            .map_err(So101Error::ServoError)?;
+        responses
+            .into_iter()
+            .map(|response| {
+                let magnitude = response.data & 0x7fff;
+                if response.data & 0x8000 != 0 && magnitude != 0 {
+                    return Err(So101Error::Other(format!(
+                        "Servo {} reported a negative position (-{} ticks), which cannot be represented as u16",
+                        response.id, magnitude
+                    )));
+                }
+                Ok(magnitude)
+            })
+            .collect()
     }
 
-    pub fn write_positions(&mut self, positions: Vec<f64>) -> Result<(), So101Error> {
-        Ok(())
+    /// Writes six nonnegative position values (0..=32767) to servo IDs 1 through 6.
+    pub fn write_positions(&mut self, positions: Vec<u16>) -> Result<(), So101Error> {
+        if positions.len() != SERVO_IDS.len() || positions.iter().any(|&position| position > 0x7fff)
+        {
+            return Err(So101Error::ServoError(ServoError::InvalidParameters));
+        }
+        let servo_controller = self
+            .servo_controller
+            .as_mut()
+            .ok_or_else(|| So101Error::Other("No servo controller configured".into()))?;
+        // A nonnegative sign-magnitude value has the same bits as its Rust u16 value.
+        let data = positions
+            .into_iter()
+            .map(|position| position.to_le_bytes().to_vec())
+            .collect();
+        servo_controller
+            .write_sync(
+                SERVO_IDS.to_vec(),
+                Sts3215MemoryTableRegister::TargetLocation,
+                data,
+            )
+            .map_err(So101Error::ServoError)
     }
 
     // returns all screw axes from so101 urdf and the gripper's base pose, used as M in the PoE formula
@@ -123,6 +168,86 @@ impl So101 {
         pose *= self.gripper_base;
         pose
     }
+
+    /// Makes the current pose read as 2048 ticks on all six servos.
+    /// Call with torque disabled and the arm held stationary.
+    pub fn reset_servo_zeros(&mut self) -> Result<(), So101Error> {
+        let servo_controller = self
+            .servo_controller
+            .as_mut()
+            .ok_or_else(|| So101Error::Other("No servo controller configured".into()))?;
+        let positions = servo_controller
+            .read_sync(
+                SERVO_IDS.to_vec(),
+                Sts3215MemoryTableRegister::CurrentLocation,
+            )
+            .map_err(So101Error::ServoError)?;
+        let corrections = servo_controller
+            .read_sync(
+                SERVO_IDS.to_vec(),
+                Sts3215MemoryTableRegister::PositionCorrection,
+            )
+            .map_err(So101Error::ServoError)?;
+        let mut new_corrections = Vec::with_capacity(SERVO_IDS.len());
+        for (position, correction) in positions.into_iter().zip(corrections) {
+            new_corrections.push(
+                centered_position_correction(position.data, correction.data)
+                    .map_err(So101Error::ServoError)?
+                    .to_vec(),
+            );
+        }
+
+        // unlock the EEPROM memory, then write the new position corrections
+        let write_result = servo_controller
+            .write_sync(
+                SERVO_IDS.to_vec(),
+                Sts3215MemoryTableRegister::EepromLock,
+                vec![vec![0]; SERVO_IDS.len()],
+            )
+            .and_then(|()| {
+                servo_controller.write_sync(
+                    SERVO_IDS.to_vec(),
+                    Sts3215MemoryTableRegister::PositionCorrection,
+                    new_corrections,
+                )
+            });
+        // Attempt to relock even when unlocking or writing the correction fails.
+        let lock_result = servo_controller.write_sync(
+            SERVO_IDS.to_vec(),
+            Sts3215MemoryTableRegister::EepromLock,
+            vec![vec![1]; SERVO_IDS.len()],
+        );
+        write_result
+            .and(lock_result)
+            .map_err(So101Error::ServoError)
+    }
+}
+
+// find the new position correction for a given position
+fn centered_position_correction(position: u16, correction: u16) -> Result<[u8; 2], ServoError> {
+    // Present position uses bit 15 for its sign; correction uses bit 11.
+    let position_magnitude = i32::from(position & 0x7fff);
+    let position = if position & 0x8000 != 0 {
+        -position_magnitude
+    } else {
+        position_magnitude
+    };
+    let correction_magnitude = i32::from(correction & 0x07ff);
+    let correction = if correction & 0x0800 != 0 {
+        -correction_magnitude
+    } else {
+        correction_magnitude
+    };
+
+    // Feetech reports position = magnetic position - correction.
+    let magnetic_position = (position + correction).rem_euclid(4096);
+    let new_correction = magnetic_position - 2048;
+    let magnitude = new_correction.unsigned_abs();
+    if magnitude > 0x07ff {
+        return Err(ServoError::InvalidParameters);
+    }
+    let encoded = magnitude as u16 | if new_correction < 0 { 0x0800 } else { 0 };
+    Ok(encoded.to_le_bytes())
 }
 
 fn get_transformation_matrix(
@@ -187,7 +312,191 @@ fn exponentiate_screw_axes(screws: &Vec<ScrewAxis>, thetas: &Vec<f64>) -> Vec<Ma
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serialport::{SerialPort, TTYPort};
     use std::f64::consts::{FRAC_PI_2, PI};
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    fn packet(body: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0xff, 0xff];
+        packet.extend_from_slice(body);
+        packet.push(!body.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
+        packet
+    }
+
+    fn position_replies(positions: [u16; 6]) -> Vec<u8> {
+        SERVO_IDS
+            .iter()
+            .zip(positions)
+            .flat_map(|(&id, value)| {
+                let [low, high] = value.to_le_bytes();
+                packet(&[id, 4, 0, low, high])
+            })
+            .collect()
+    }
+
+    fn with_servo_transactions(
+        transactions: Vec<(Vec<u8>, Vec<u8>)>,
+        check: impl FnOnce(&mut So101),
+    ) {
+        let (mut peer, port) = TTYPort::pair().unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let _peer_guard = peer.try_clone().unwrap();
+        let port_name = port.name().unwrap();
+        drop(port);
+        let mut robot = So101 {
+            servo_controller: Some(Sts3215::new(&port_name, 1_000_000, 1000).unwrap()),
+            screw_axes: [ScrewAxis::default(); 5],
+            gripper_base: Matrix4::identity(),
+        };
+        let worker = std::thread::spawn(move || {
+            for (expected, replies) in transactions {
+                let mut request = vec![0; expected.len()];
+                peer.read_exact(&mut request).unwrap();
+                assert_eq!(request, expected);
+                peer.write_all(&replies).unwrap();
+            }
+        });
+        check(&mut robot);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn positions_are_read_and_written_as_rust_u16_values() {
+        let transactions = vec![
+            (
+                packet(&[0xfe, 10, 0x82, 0x38, 2, 1, 2, 3, 4, 5, 6]),
+                position_replies([0, 1, 2048, 4095, 0x7fff, 0x8000]),
+            ),
+            (
+                packet(&[
+                    0xfe, 22, 0x83, 0x2a, 2, 1, 0, 0, 2, 1, 0, 3, 0, 8, 4, 0xff, 0x0f, 5, 0xff,
+                    0x7f, 6, 0, 0,
+                ]),
+                vec![],
+            ),
+        ];
+        with_servo_transactions(transactions, |robot| {
+            let positions = robot.read_positions().unwrap();
+            assert_eq!(positions, vec![0, 1, 2048, 4095, 32767, 0]);
+            robot.write_positions(positions).unwrap();
+        });
+    }
+
+    #[test]
+    fn negative_positions_cannot_be_read_as_u16() {
+        with_servo_transactions(
+            vec![(
+                packet(&[0xfe, 10, 0x82, 0x38, 2, 1, 2, 3, 4, 5, 6]),
+                position_replies([0, 1, 2048, 4095, 0x8064, 0]),
+            )],
+            |robot| {
+                assert!(
+                    matches!(robot.read_positions(), Err(So101Error::Other(message))
+                if message.contains("Servo 5") && message.contains("-100"))
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn write_positions_rejects_wrong_counts_and_unrepresentable_values() {
+        with_servo_transactions(vec![], |robot| {
+            for positions in [
+                vec![],
+                vec![0; 5],
+                vec![0; 7],
+                vec![0x8000; 6],
+                vec![u16::MAX; 6],
+            ] {
+                assert!(matches!(
+                    robot.write_positions(positions),
+                    Err(So101Error::ServoError(ServoError::InvalidParameters))
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn correction_payload_uses_signed_magnitude_and_little_endian_bytes() {
+        for (position, old_correction, expected) in [
+            (2048, 0, [0, 0]),
+            (2148, 0, [0x64, 0]),
+            (1948, 0, [0x64, 0x08]),
+            (4095, 0, [0xff, 0x07]),
+            (1, 0, [0xff, 0x0f]),
+            (2048, 100, [0x64, 0]),
+            (2048, 0x0864, [0x64, 0x08]),
+            (2300, 0x0864, [0x98, 0]),
+            (1800, 100, [0x94, 0x08]),
+            (0x8064, 50, [0xce, 0x07]),
+            (4000, 200, [0x98, 0x0f]),
+        ] {
+            assert_eq!(
+                centered_position_correction(position, old_correction).unwrap(),
+                expected,
+                "position: {position}, old correction: {old_correction:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrepresentable_correction_is_rejected() {
+        assert!(matches!(
+            centered_position_correction(0, 0),
+            Err(ServoError::InvalidParameters)
+        ));
+    }
+
+    #[test]
+    fn reset_servo_zeros_writes_each_correction_and_relocks_eeprom() {
+        let positions: [u16; 6] = [2148, 1948, 2048, 4095, 1, 0x8064];
+        let corrections: [u16; 6] = [0, 0, 100, 0, 0, 50];
+        let position_replies: Vec<_> = SERVO_IDS
+            .iter()
+            .zip(positions)
+            .flat_map(|(&id, value)| {
+                let [low, high] = value.to_le_bytes();
+                packet(&[id, 4, 0, low, high])
+            })
+            .collect();
+        let correction_replies: Vec<_> = SERVO_IDS
+            .iter()
+            .zip(corrections)
+            .flat_map(|(&id, value)| {
+                let [low, high] = value.to_le_bytes();
+                packet(&[id, 4, 0, low, high])
+            })
+            .collect();
+        let transactions = vec![
+            (
+                packet(&[0xfe, 10, 0x82, 0x38, 2, 1, 2, 3, 4, 5, 6]),
+                position_replies,
+            ),
+            (
+                packet(&[0xfe, 10, 0x82, 0x1f, 2, 1, 2, 3, 4, 5, 6]),
+                correction_replies,
+            ),
+            (
+                packet(&[0xfe, 16, 0x83, 0x37, 1, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]),
+                vec![],
+            ),
+            (
+                packet(&[
+                    0xfe, 22, 0x83, 0x1f, 2, 1, 0x64, 0, 2, 0x64, 0x08, 3, 0x64, 0, 4, 0xff, 0x07,
+                    5, 0xff, 0x0f, 6, 0xce, 0x07,
+                ]),
+                vec![],
+            ),
+            (
+                packet(&[0xfe, 16, 0x83, 0x37, 1, 1, 1, 2, 1, 3, 1, 4, 1, 5, 1, 6, 1]),
+                vec![],
+            ),
+        ];
+        with_servo_transactions(transactions, |robot| {
+            robot.reset_servo_zeros().unwrap();
+        });
+    }
 
     fn joint_angle_cases() -> Vec<[f64; 5]> {
         let mut cases = vec![

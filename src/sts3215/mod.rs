@@ -64,6 +64,9 @@ pub enum Sts3215MemoryTableRegister {
     OperationMode,
     TargetLocation,
     CurrentVoltage,
+    PositionCorrection,
+    EepromLock,
+    TorqueSwitch
 }
 
 impl Sts3215MemoryTableRegister {
@@ -75,6 +78,9 @@ impl Sts3215MemoryTableRegister {
             Sts3215MemoryTableRegister::CurrentLocation => 0x38,
             Sts3215MemoryTableRegister::TargetLocation => 0x2A,
             Sts3215MemoryTableRegister::CurrentVoltage => 0x3E,
+            Sts3215MemoryTableRegister::PositionCorrection => 0x1F,
+            Sts3215MemoryTableRegister::EepromLock => 0x37,
+            Sts3215MemoryTableRegister::EepromLock => 0x28,
         }
     }
 
@@ -86,6 +92,9 @@ impl Sts3215MemoryTableRegister {
             Sts3215MemoryTableRegister::CurrentLocation => 2,
             Sts3215MemoryTableRegister::TargetLocation => 2,
             Sts3215MemoryTableRegister::CurrentVoltage => 1,
+            Sts3215MemoryTableRegister::PositionCorrection => 2,
+            Sts3215MemoryTableRegister::EepromLock => 1,
+            Sts3215MemoryTableRegister::TorqueSwitch => 1,
         }
     }
 }
